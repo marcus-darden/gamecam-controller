@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>game-cam controller</title>
+<style>
+  :root { color-scheme: light dark; --bg:#f4f5f2; --card:#fff; --ink:#15201b; --dim:#5a6761; --line:#d5dbd6;
+          --go:#0b6b3f; --stop:#b3261e; --warn:#8a5200; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#101512; --card:#1a211d; --ink:#eef3ef; --dim:#a3b0a8;
+          --line:#334039; --go:#1f9d61; --stop:#e0483e; --warn:#f0b04f; } }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:16px 16px calc(24px + env(safe-area-inset-bottom)); background:var(--bg); color:var(--ink);
+         font:17px/1.4 system-ui, sans-serif; max-width:560px; margin-inline:auto; }
+  h1 { font-size:20px; margin:0 0 12px; }
+  .cam { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px; margin-bottom:12px; }
+  .row { display:flex; justify-content:space-between; align-items:center; gap:12px; }
+  .name { font-weight:650; }
+  .state { color:var(--dim); font-variant-numeric:tabular-nums; }
+  .state.rec { color:var(--stop); font-weight:700; }
+  .facts { color:var(--dim); margin-top:6px; font-variant-numeric:tabular-nums; min-height:1.4em; }
+  .bad { color:var(--warn); margin:6px 0 0; padding-left:18px; }
+  button, select { font:inherit; min-height:48px; border-radius:10px; border:1px solid var(--line); background:var(--card);
+         color:var(--ink); padding:0 16px; }
+  button:disabled { opacity:.4; }
+  button:focus-visible, select:focus-visible { outline:3px solid var(--go); outline-offset:2px; }
+  #shutter { width:100%; min-height:112px; font-size:28px; font-weight:700; color:#fff; background:var(--go); border:0;
+         margin:4px 0 12px; }
+  #shutter.on { background:var(--stop); }
+  #msg { min-height:3em; }
+</style>
+</head>
+<body>
+<h1>game-cam controller</h1>
+<div id="cams"></div>
+<button id="shutter" disabled>Start both</button>
+<p id="msg" role="status">Turn both cameras on, then connect each one.</p>
+<button id="setup" disabled>Apply camera settings</button>
+<script>
+"use strict";
+// GoPro Bluetooth protocol, the same as gamecam/gopro_ble.py.
+const uuid = n => `b5f9${n}-aa8d-11e3-9046-0002a5d5c51b`;
+const SERVICE = 0xfea6;
+const CMD = ["0072", "0073"], SET = ["0074", "0075"], QRY = ["0076", "0077"];
+const STATUS = { encoding: 10, seconds: 13, videoLeft: 35, battery: 70 };
+// [setting id, value, what it is]; resolution before frame rate before lens
+const PROFILES = {
+  "MAX": [[2, 9, "1080p"], [3, 8, "30 fps"], [121, 4, "Linear lens"], [135, 0, "stabilisation off"]],
+  "HERO11": [[2, 1, "4K 16:9"], [3, 8, "30 fps"], [121, 4, "Linear lens"], [135, 0, "stabilisation off"],
+             [134, 2, "60 Hz anti-flicker"], [59, 0, "never power off"]],
+};
+
+class Reassembler {           // joins notification packets into whole messages
+  buf = []; need = 0;
+  feed(p) {
+    if (p[0] & 0x80) this.buf.push(...p.slice(1));
+    else {
+      const kind = (p[0] >> 5) & 3;
+      let start;
+      if (kind === 0) { this.need = p[0] & 0x1f; start = 1; }
+      else if (kind === 1) { this.need = ((p[0] & 0x1f) << 8) | p[1]; start = 2; }
+      else { this.need = (p[1] << 8) | p[2]; start = 3; }
+      this.buf = [...p.slice(start)];
+    }
+    if (this.buf.length < this.need) return null;
+    const msg = this.buf.slice(0, this.need);
+    this.buf = [];
+    return msg;
+  }
+}
+
+class Camera {
+  constructor(role, profile) { this.role = role; this.profile = profile; this.info = {}; this.problems = []; this.queue = Promise.resolve(); }
+  get connected() { return !!this.device?.gatt.connected && !!this.chars; }
+
+  async pick() {
+    this.device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE] }] });
+    this.device.addEventListener("gattserverdisconnected", () => { this.chars = null; draw(); this.retry(); });
+    await this.connect();
+  }
+  async connect() {
+    const svc = await (await this.device.gatt.connect()).getPrimaryService(SERVICE);
+    const chars = {};
+    for (const [w, r] of [CMD, SET, QRY]) {
+      chars[w] = await svc.getCharacteristic(uuid(w));
+      const n = await svc.getCharacteristic(uuid(r)), join = new Reassembler();
+      n.addEventListener("characteristicvaluechanged", e => {
+        const v = e.target.value, msg = join.feed(new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
+        if (msg && this.waiting?.channel === w && msg[0] === this.waiting.id) this.waiting.done(msg);
+      });
+      await n.startNotifications();
+    }
+    this.chars = chars;
+    await this.refresh();
+  }
+  async retry() {             // walked out of range: keep trying, the camera goes on recording
+    while (this.device && !this.connected) {
+      await new Promise(r => setTimeout(r, 3000));
+      try { await this.connect(); } catch { /* next round */ }
+    }
+    draw();
+  }
+  // one request at a time per camera
+  ask(channel, payload, ms = 5000) {
+    const run = async () => {
+      if (!this.chars) throw new Error("not connected");
+      let timer;
+      const answer = new Promise((done, fail) => {
+        this.waiting = { channel, id: payload[0], done };
+        timer = setTimeout(() => fail(new Error("no answer")), ms);
+      });
+      answer.catch(() => {});
+      try {
+        const c = this.chars[channel], bytes = new Uint8Array([payload.length, ...payload]);
+        await (c.writeValueWithResponse ? c.writeValueWithResponse(bytes) : c.writeValue(bytes));
+        return await answer;
+      } finally { clearTimeout(timer); this.waiting = null; }
+    };
+    const p = this.queue.then(run);
+    this.queue = p.catch(() => {});
+    return p;
+  }
+  async shutter(on) {
+    const m = await this.ask("0072", [1, 1, on ? 1 : 0]);
+    if (m[1] !== 0) throw new Error("the camera refused");
+  }
+  keepAlive() { return this.ask("0074", [91, 1, 66]).catch(() => {}); }
+  async refresh() {
+    const m = await this.ask("0076", [0x13, ...Object.values(STATUS)]);
+    if (m[1] !== 0) return;
+    const raw = {};
+    for (let i = 2; i + 1 < m.length; i += 2 + m[i + 1])
+      raw[m[i]] = m.slice(i + 2, i + 2 + m[i + 1]).reduce((a, b) => a * 256 + b, 0);
+    for (const [k, id] of Object.entries(STATUS)) this.info[k] = raw[id];
+  }
+  async setup() {
+    this.problems = [];
+    const note = t => this.problems.push(t + ": set it on the camera");
+    try { if ((await this.ask("0072", [0x3e, 2, 0x03, 0xe8]))[1] !== 0) note("video mode"); } catch { note("video mode"); }
+    for (const [id, value, label] of PROFILES[this.profile]) {
+      try { if ((await this.ask("0074", [id, 1, value]))[1] !== 0) note(label); } catch { note(label); }
+    }
+    await this.refresh().catch(() => {});
+  }
+}
+
+const cams = [new Camera("Left", "MAX"), new Camera("Right", "HERO11")];
+const $ = id => document.getElementById(id);
+const say = t => { $("msg").textContent = t; };
+const pad = n => String(n).padStart(2, "0");
+let busy = false;
+
+for (const [i, c] of cams.entries()) {
+  const d = document.createElement("section");
+  d.className = "cam";
+  d.innerHTML = `<div class="row"><span class="name">${c.role}</span><span class="state"></span></div>
+    <div class="facts"></div><ul class="bad" hidden></ul>
+    <div class="row" style="margin-top:10px"><button class="connect">Connect</button>
+    <select aria-label="${c.role} camera model">${Object.keys(PROFILES).map(p =>
+      `<option${p === c.profile ? " selected" : ""}>${p}</option>`).join("")}</select></div>`;
+  d.querySelector(".connect").onclick = () => work(`Connecting the ${c.role.toLowerCase()} camera…`, async () => {
+    await (c.device ? c.connect() : c.pick());
+    say(cams.every(x => x.connected) ? "Both connected. Apply the settings, check the aim, then start." : "Now connect the other camera.");
+  });
+  d.querySelector("select").onchange = e => { c.profile = e.target.value; };
+  $("cams").append(d);
+  c.el = d;
+}
+
+function draw() {
+  for (const c of cams) {
+    const s = c.info, q = x => c.el.querySelector(x), st = q(".state");
+    st.textContent = !c.connected ? (c.device ? "out of reach, trying again" : "not connected")
+      : s.encoding ? `REC ${Math.floor((s.seconds || 0) / 60)}:${pad((s.seconds || 0) % 60)}` : "ready";
+    st.classList.toggle("rec", c.connected && !!s.encoding);
+    const left = s.videoLeft;
+    q(".facts").textContent = s.battery === undefined ? "" : `Battery ${s.battery}%` +
+      (left === undefined ? "" : `, card ${Math.floor(left / 3600)} h ${pad(Math.floor(left % 3600 / 60))} min left`);
+    const ul = q(".bad");
+    ul.hidden = !c.problems.length;
+    ul.replaceChildren(...c.problems.map(t => Object.assign(document.createElement("li"), { textContent: t })));
+    q(".connect").disabled = busy || c.connected;
+  }
+  const on = cams.some(c => c.info.encoding), b = $("shutter");
+  b.textContent = on ? "Stop both" : "Start both";
+  b.classList.toggle("on", on);
+  // starting needs both cameras; stopping must work with whichever one answers
+  b.disabled = busy || !(on ? cams.some(c => c.connected) : cams.every(c => c.connected));
+  $("setup").disabled = busy || on || !cams.some(c => c.connected);
+}
+
+async function work(text, f) {
+  if (busy) return;
+  busy = true; say(text); draw();
+  try { await f(); }
+  catch (e) { say(e.name === "NotFoundError" ? "No camera chosen." : `That didn't work: ${e.message}. Try again.`); }
+  busy = false; draw();
+}
+
+$("shutter").onclick = () => {
+  const on = !cams.some(c => c.info.encoding);
+  if (!on && !confirm("Stop recording on both cameras?")) return;
+  work(on ? "Starting…" : "Stopping…", async () => {
+    const r = await Promise.allSettled(cams.map(c => c.shutter(on)));
+    await new Promise(done => setTimeout(done, 1200));       // the cameras take a moment to report it
+    await Promise.allSettled(cams.map(c => c.refresh()));
+    const wrong = cams.filter((c, i) => r[i].status === "rejected" || !!c.info.encoding !== on).map(c => c.role.toLowerCase());
+    say(wrong.length ? `Check the ${wrong.join(" and ")} camera: it did not ${on ? "start" : "stop"}. Use its own button.`
+      : on ? "Both are recording. Clap once in front of the cameras." : "Both have stopped.");
+  });
+};
+$("setup").onclick = () => work("Applying the settings…", async () => {
+  await Promise.all(cams.filter(c => c.connected).map(c => c.setup()));
+  say(cams.some(c => c.problems.length) ? "Some settings were refused, see above." : "All settings are applied.");
+});
+
+setInterval(() => cams.forEach(c => c.connected && c.keepAlive()), 3000);
+setInterval(async () => {
+  await Promise.allSettled(cams.filter(c => c.connected).map(c => c.refresh()));
+  draw();
+}, 5000);
+if (!navigator.bluetooth) say("This browser has no Bluetooth. On an iPhone open this page in the Bluefy app; on Android use Chrome.");
+draw();
+</script>
+</body>
+</html>
