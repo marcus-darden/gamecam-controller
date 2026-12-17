@@ -28,6 +28,9 @@
          margin:4px 0 12px; }
   #shutter.on { background:var(--stop); }
   #msg { min-height:3em; }
+  summary { padding:14px 0; cursor:pointer; }
+  textarea { width:100%; font:13px/1.4 ui-monospace, monospace; background:var(--card); color:var(--ink);
+         border:1px solid var(--line); border-radius:10px; padding:10px; margin-bottom:8px; }
 </style>
 </head>
 <body>
@@ -36,16 +39,22 @@
 <button id="shutter" disabled>Start both</button>
 <p id="msg" role="status">Turn both cameras on, then connect each one.</p>
 <button id="setup" disabled>Apply camera settings</button>
+<details id="report" hidden><summary>Report: what each camera answered</summary>
+<textarea readonly rows="12" aria-label="Report"></textarea><button id="copy">Copy report</button></details>
 <script>
 "use strict";
 // GoPro Bluetooth protocol, the same as gamecam/gopro_ble.py.
 const uuid = n => `b5f9${n}-aa8d-11e3-9046-0002a5d5c51b`;
 const SERVICE = 0xfea6;
 const CMD = ["0072", "0073"], SET = ["0074", "0075"], QRY = ["0076", "0077"];
+const BUSY = 8;
 const STATUS = { encoding: 10, seconds: 13, videoLeft: 35, battery: 70 };
 // [setting id, value, what it is]; resolution before frame rate before lens
 const PROFILES = {
-  "MAX": [[2, 9, "1080p"], [3, 8, "30 fps"], [121, 4, "Linear lens"], [135, 0, "stabilisation off"]],
+  // the numbers for the MAX are from its own settings list (goprowifihack, gpControl_MAX.json); 135 is not in it
+  "MAX": [[142, 0, "HERO mode"], [2, 9, "1080p"], [3, 8, "30 fps"], [121, 4, "Linear lens"], [135, 0, "stabilisation off"],
+          [134, 0, "60 Hz anti-flicker"], [59, 0, "never power off"], [114, 1, "Protune on"],
+          [115, 2, "white balance 5500K"], [150, 0, "horizon levelling off"]],
   "HERO11": [[2, 1, "4K 16:9"], [3, 8, "30 fps"], [121, 4, "Linear lens"], [135, 0, "stabilisation off"],
              [134, 2, "60 Hz anti-flicker"], [59, 0, "never power off"]],
 };
@@ -69,16 +78,33 @@ class Reassembler {           // joins notification packets into whole messages
   }
 }
 
+function tlv(m) {             // answer to a query: [query, result, id, length, value..., id, length, value...]
+  const out = {};
+  for (let i = 2; i + 1 < m.length; i += 2 + m[i + 1])
+    out[m[i]] = m.slice(i + 2, i + 2 + m[i + 1]).reduce((a, b) => a * 256 + b, 0);
+  return out;
+}
+
 class Camera {
   constructor(role, profile) { this.role = role; this.profile = profile; this.info = {}; this.problems = []; this.queue = Promise.resolve(); }
   get connected() { return !!this.device?.gatt.connected && !!this.chars; }
 
   async pick() {
-    this.device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE] }] });
-    this.device.addEventListener("gattserverdisconnected", () => { this.chars = null; draw(); this.retry(); });
-    await this.connect();
+    const dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE] }] });
+    if (cams.some(c => c !== this && c.device && (c.device === dev || c.device.id && c.device.id === dev.id)))
+      throw new Error(`${dev.name || "that camera"} is already the other camera`);
+    this.device = dev;
+    dev.addEventListener("gattserverdisconnected", () => {
+      this.chars = null;
+      this.waiting?.fail(new Error("the connection dropped"));
+      draw(); this.retry();
+    });
+    try { await this.connect(); }
+    catch (e) { this.device = null; this.chars = null; dev.gatt.disconnect?.(); throw e; }   // so another one can be chosen
   }
-  async connect() {
+  // the button and the automatic reconnect share one attempt
+  connect() { return this.connecting ??= this.open().finally(() => { this.connecting = null; }); }
+  async open() {
     const svc = await (await this.device.gatt.connect()).getPrimaryService(SERVICE);
     const chars = {};
     for (const [w, r] of [CMD, SET, QRY]) {
@@ -91,13 +117,34 @@ class Camera {
       await n.startNotifications();
     }
     this.chars = chars;
+    await this.identify();
     await this.refresh();
   }
+  async identify() {          // a camera needs a moment after connecting; it is ready when it tells its model
+    for (let i = 0, quiet = 0; i < 5 && !this.silent; i++) {
+      const m = await this.ask("0072", [0x3c], 2000).catch(() => null);
+      if (!m && this.chars && ++quiet === 2) this.silent = true;       // doesn't know the question: don't ask again
+      if (m && m[1] === 0) {
+        const parts = [];     // model number, model name, (unused), firmware, serial number, ...
+        for (let k = 2; k < m.length; k += 1 + m[k]) parts.push(String.fromCharCode(...m.slice(k + 1, k + 1 + m[k])).replace(/\0/g, ""));
+        this.model = parts[1]; this.firmware = parts[3];
+        const p = /HERO11/i.test(this.model) ? "HERO11" : /^(GoPro )?MAX$/i.test(this.model) ? "MAX" : null;
+        if (p) { this.profile = p; this.el.querySelector("select").value = p; }
+        return;
+      }
+      if (!this.chars) return;
+      await new Promise(r => setTimeout(r, 500));
+    }
+  }
   async retry() {             // walked out of range: keep trying, the camera goes on recording
+    if (this.retrying) return;
+    this.retrying = true;
     while (this.device && !this.connected) {
       await new Promise(r => setTimeout(r, 3000));
+      if (!this.device || this.connected) break;
       try { await this.connect(); } catch { /* next round */ }
     }
+    this.retrying = false;
     draw();
   }
   // one request at a time per camera
@@ -106,7 +153,7 @@ class Camera {
       if (!this.chars) throw new Error("not connected");
       let timer;
       const answer = new Promise((done, fail) => {
-        this.waiting = { channel, id: payload[0], done };
+        this.waiting = { channel, id: payload[0], done, fail };
         timer = setTimeout(() => fail(new Error("no answer")), ms);
       });
       answer.catch(() => {});
@@ -128,18 +175,38 @@ class Camera {
   async refresh() {
     const m = await this.ask("0076", [0x13, ...Object.values(STATUS)]);
     if (m[1] !== 0) return;
-    const raw = {};
-    for (let i = 2; i + 1 < m.length; i += 2 + m[i + 1])
-      raw[m[i]] = m.slice(i + 2, i + 2 + m[i + 1]).reduce((a, b) => a * 256 + b, 0);
+    const raw = tlv(m);
     for (const [k, id] of Object.entries(STATUS)) this.info[k] = raw[id];
+  }
+  async settled() {           // a camera refuses settings while it is still busy with the last one
+    for (let i = 0; i < 15; i++) {
+      const m = await this.ask("0076", [0x13, BUSY], 2000).catch(() => null);
+      if (!m || m[1] !== 0 || !tlv(m)[BUSY]) return;
+      await new Promise(r => setTimeout(r, 200));
+    }
   }
   async setup() {
     this.problems = [];
-    const note = t => this.problems.push(t + ": set it on the camera");
-    try { if ((await this.ask("0072", [0x3e, 2, 0x03, 0xe8]))[1] !== 0) note("video mode"); } catch { note("video mode"); }
-    for (const [id, value, label] of PROFILES[this.profile]) {
-      try { if ((await this.ask("0074", [id, 1, value]))[1] !== 0) note(label); } catch { note(label); }
+    const wanted = PROFILES[this.profile], code = {};
+    const send = (channel, payload) => this.ask(channel, payload).then(m => m[1], e => e.message);
+    const mode = await send("0072", [0x3e, 2, 0x03, 0xe8]);
+    if (mode !== 0) this.problems.push("video mode: set it on the camera");
+    for (const [id, value] of wanted) {
+      await this.settled();
+      code[id] = await send("0074", [id, 1, value]);
     }
+    await this.settled();
+    // what the camera says it is set to counts more than whether it took the command
+    const read = async ids => { const m = await this.ask("0076", [0x12, ...ids]).catch(() => null); return m && m[1] === 0 ? tlv(m) : {}; };
+    const now = await read(wanted.map(w => w[0])), all = await read([]);
+    for (const [id, value, label] of wanted) {
+      const is = now[id] ?? all[id];
+      if (is === undefined ? code[id] !== 0 : is !== value) this.problems.push(label + ": set it on the camera");
+    }
+    this.report = [`${this.role}: ${this.model || "model unknown"}, firmware ${this.firmware || "unknown"}, settings for ${this.profile}`,
+      `video mode: answer ${mode}`,
+      ...wanted.map(([id, value, label]) => `${label}: setting ${id} to ${value}, answer ${code[id]}, now ${now[id] ?? all[id] ?? "not told"}`),
+      `all settings: ${Object.entries(all).map(([k, v]) => `${k}=${v}`).join(" ") || "not told"}`].join("\n");
     await this.refresh().catch(() => {});
   }
 }
@@ -160,6 +227,7 @@ for (const [i, c] of cams.entries()) {
       `<option${p === c.profile ? " selected" : ""}>${p}</option>`).join("")}</select></div>`;
   d.querySelector(".connect").onclick = () => work(`Connecting the ${c.role.toLowerCase()} camera…`, async () => {
     await (c.device ? c.connect() : c.pick());
+    stayAwake();
     say(cams.every(x => x.connected) ? "Both connected. Apply the settings, check the aim, then start." : "Now connect the other camera.");
   });
   d.querySelector("select").onchange = e => { c.profile = e.target.value; };
@@ -176,6 +244,7 @@ function draw() {
     const left = s.videoLeft;
     q(".facts").textContent = s.battery === undefined ? "" : `Battery ${s.battery}%` +
       (left === undefined ? "" : `, card ${Math.floor(left / 3600)} h ${pad(Math.floor(left % 3600 / 60))} min left`);
+    q(".name").textContent = [c.role, c.device && (c.device.name || "GoPro"), c.device && c.model].filter(Boolean).join(", ");
     const ul = q(".bad");
     ul.hidden = !c.problems.length;
     ul.replaceChildren(...c.problems.map(t => Object.assign(document.createElement("li"), { textContent: t })));
@@ -211,8 +280,20 @@ $("shutter").onclick = () => {
 };
 $("setup").onclick = () => work("Applying the settings…", async () => {
   await Promise.all(cams.filter(c => c.connected).map(c => c.setup()));
-  say(cams.some(c => c.problems.length) ? "Some settings were refused, see above." : "All settings are applied.");
+  $("report").querySelector("textarea").value = cams.map(c => c.report).filter(Boolean).join("\n\n");
+  $("report").hidden = false;
+  say(cams.some(c => c.problems.length) ? "Some settings are not right yet, see above." : "All settings are applied.");
 });
+
+$("copy").onclick = async () => {
+  const t = $("report").querySelector("textarea");
+  try { await navigator.clipboard.writeText(t.value); say("Report copied."); }
+  catch { t.focus(); t.select(); say("Copying is blocked here. The report is selected: copy it by hand."); }
+};
+
+// a phone that locks its screen stops the page; not every browser can prevent that
+const stayAwake = () => { if (!document.hidden && cams.some(c => c.connected)) navigator.wakeLock?.request("screen").catch(() => {}); };
+document.addEventListener("visibilitychange", stayAwake);
 
 setInterval(() => cams.forEach(c => c.connected && c.keepAlive()), 3000);
 setInterval(async () => {
