@@ -28,6 +28,14 @@
          margin:4px 0 12px; }
   #shutter.on { background:var(--stop); }
   #msg { min-height:3em; }
+  #panobox { overflow-x:auto; border-radius:10px; background:#000; }
+  #pano { display:block; width:100%; }
+  #pano.big { width:auto; height:70vh; }
+  .side { border-top:1px solid var(--line); padding:12px 0; }
+  .side p { margin:4px 0; overflow-wrap:anywhere; }
+  .side a { color:var(--go); display:inline-block; padding:12px 12px 12px 0; }
+  .side label { display:block; margin-top:8px; }
+  .side input { display:block; font:inherit; margin-top:4px; max-width:100%; min-height:44px; }
   summary { padding:14px 0; cursor:pointer; }
   textarea { width:100%; font:13px/1.4 ui-monospace, monospace; background:var(--card); color:var(--ink);
          border:1px solid var(--line); border-radius:10px; padding:10px; margin-bottom:8px; }
@@ -41,12 +49,22 @@
 <button id="setup" disabled>Apply camera settings</button>
 <details id="report" hidden><summary>Report: what each camera answered</summary>
 <textarea readonly rows="12" aria-label="Report"></textarea><button id="copy">Copy report</button></details>
+<details id="aim"><summary>Aiming check: both sides in one picture</summary>
+<p>1. Put both cameras on the tripod, connect them and apply the settings. This records 2 seconds on each.</p>
+<button id="clips" disabled>Record aiming clips</button>
+<p>2. Join one camera's Wi-Fi, get its clip, then do the same with the other.</p>
+<div id="sides"></div>
+<p id="aimmsg" role="status"></p>
+<div id="panobox" hidden><canvas id="pano" role="img" aria-label="Both sides in one picture"></canvas></div>
+<p id="aimhelp" hidden>The yellow frame is about the most a wide shot can use. Both hoops, both baselines and the near sideline should be well inside it: the picture right in its corners may be black or stretched. Tap the picture to enlarge it. Move the cameras, then record new clips to check again.</p>
+</details>
 <script>
 "use strict";
 // GoPro Bluetooth protocol, the same as gamecam/gopro_ble.py.
 const uuid = n => `b5f9${n}-aa8d-11e3-9046-0002a5d5c51b`;
 const SERVICE = 0xfea6;
 const CMD = ["0072", "0073"], SET = ["0074", "0075"], QRY = ["0076", "0077"];
+const WIFI = uuid("0001"), WIFI_NAME = uuid("0002"), WIFI_PASSWORD = uuid("0003");
 const BUSY = 8;
 const STATUS = { encoding: 10, seconds: 13, videoLeft: 35, battery: 70 };
 // [setting id, value, what it is]; resolution before frame rate before lens
@@ -85,12 +103,23 @@ function tlv(m) {             // answer to a query: [query, result, id, length, 
   return out;
 }
 
+function fields(b) {          // protobuf: {field number: bytes}, enough for short text answers
+  const out = {};
+  for (let i = 0; i < b.length;) {
+    const n = b[i] >> 3, kind = b[i++] & 7;
+    if (kind === 2) { out[n] = b.slice(i + 1, i + 1 + b[i]); i += 1 + b[i]; }
+    else if (kind === 0) { while (b[i++] & 0x80); }
+    else break;
+  }
+  return out;
+}
+
 class Camera {
   constructor(role, profile) { this.role = role; this.profile = profile; this.info = {}; this.problems = []; this.queue = Promise.resolve(); }
   get connected() { return !!this.device?.gatt.connected && !!this.chars; }
 
   async pick() {
-    const dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE] }] });
+    const dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE] }], optionalServices: [WIFI] });
     if (cams.some(c => c !== this && c.device && (c.device === dev || c.device.id && c.device.id === dev.id)))
       throw new Error(`${dev.name || "that camera"} is already the other camera`);
     this.device = dev;
@@ -178,6 +207,26 @@ class Camera {
     const raw = tlv(m);
     for (const [k, id] of Object.entries(STATUS)) this.info[k] = raw[id];
   }
+  async aimClip() {          // a 2 second clip with the settings of the game, and the way to get it over the camera's Wi-Fi
+    this.clip = this.wifi = null;
+    try { await this.shutter(true); await new Promise(r => setTimeout(r, 2000)); }
+    finally { await this.shutter(false).catch(() => this.shutter(false)); }
+    await this.settled();
+    const m = await this.ask("0076", [0xf5, 0x6d]).catch(() => null);      // last captured file; the MAX doesn't know this
+    if (m && m[1] === 0xed) {
+      const media = fields(m.slice(2))[2];
+      const [folder, file] = media ? [1, 2].map(k => String.fromCharCode(...fields(media)[k] || [])) : [];
+      if (/^\w+$/.test(folder || "") && /^\w+\.\w+$/.test(file || "")) this.clip = `${folder}/${file}`;
+    }
+    await this.ask("0072", [0x17, 1, 1]).catch(() => {});                   // Wi-Fi on
+    try {
+      const svc = await this.device.gatt.getPrimaryService(WIFI);
+      const text = async u => new TextDecoder().decode(await (await svc.getCharacteristic(u)).readValue()).replace(/\0/g, "");
+      this.wifi = { name: await text(WIFI_NAME), password: await text(WIFI_PASSWORD) };
+    } catch { /* shown on the camera: Preferences, Connections, Camera Info */ }
+    await this.refresh();
+    if (this.info.encoding) throw new Error("it is still recording");
+  }
   async settled() {           // a camera refuses settings while it is still busy with the last one
     for (let i = 0; i < 15; i++) {
       const m = await this.ask("0076", [0x13, BUSY], 2000).catch(() => null);
@@ -209,6 +258,163 @@ class Camera {
       `all settings: ${Object.entries(all).map(([k, v]) => `${k}=${v}`).join(" ") || "not told"}`].join("\n");
     await this.refresh().catch(() => {});
   }
+}
+
+// ---- Rough stitch for aiming. Both pictures must have the lens of the video (Linear, 16:9). ----
+// width / focal length, and the turn between the cameras, from the games of 12/12 and 12/13
+const LENS = { "MAX": 1.848, "HERO11": 2.101 };
+const TURN = [0, -1.1, -0.12];
+const TILT = 0.14;            // how far the pair usually looks down (radians)
+
+function turnMatrix([x, y, z]) {   // Rodrigues
+  const a = Math.hypot(x, y, z) || 1e-9, c = Math.cos(a), s = Math.sin(a), t = 1 - c;
+  x /= a; y /= a; z /= a;
+  return [t*x*x + c, t*x*y - s*z, t*x*z + s*y, t*x*y + s*z, t*y*y + c, t*y*z - s*x, t*x*z - s*y, t*y*z + s*x, t*z*z + c];
+}
+
+// grey picture of the given width without its slow changes in brightness, so that only detail counts
+function detail(img, w) {
+  const h = Math.round(w * img.height / img.width), g = new Float32Array(w * h), n = new Float32Array(w * h);
+  for (let y = 0; y < img.height; y++) for (let x = 0; x < img.width; x++) {
+    const i = (y * img.width + x) * 4, j = Math.min(h - 1, y * h / img.height | 0) * w + Math.min(w - 1, x * w / img.width | 0);
+    g[j] += img.data[i] + img.data[i + 1] + img.data[i + 2]; n[j]++;
+  }
+  for (let i = 0; i < g.length; i++) g[i] /= n[i] * 3 || 1;
+  const blur = (a, r) => {
+    for (const [len, lines, step, next] of [[w, h, 1, w], [h, w, w, 1]]) {
+      const out = new Float32Array(a.length);
+      for (let l = 0; l < lines; l++) {
+        let sum = 0, k = 0;
+        for (let i = -r; i < len; i++) {
+          if (i + r < len) { sum += a[l * next + (i + r) * step]; k++; }
+          if (i - r - 1 >= 0) { sum -= a[l * next + (i - r - 1) * step]; k--; }
+          if (i >= 0) out[l * next + i * step] = sum / k;
+        }
+      }
+      a = out;
+    }
+    return a;
+  };
+  const fine = blur(blur(g, 1), 1), slow = blur(blur(g, 12), 12);
+  for (let i = 0; i < g.length; i++) fine[i] = Math.max(-25, Math.min(25, fine[i] - slow[i]));
+  return { w, h, d: fine };
+}
+
+// how well the two pictures agree (-1 to 1) where they overlap, if the right camera is turned by r
+function agreement(a, b, la, lb, r, step) {
+  const M = turnMatrix(r), fa = a.w / la, fb = b.w / lb;
+  let n = 0, sa = 0, sb = 0, aa = 0, bb = 0, ab = 0;
+  for (let y = step; y < a.h; y += step) for (let x = a.w * 0.45 | 0; x < a.w; x += step) {
+    const u = (x - a.w / 2) / fa, v = (y - a.h / 2) / fa;
+    const z = M[6] * u + M[7] * v + M[8];
+    if (z <= 0.05) continue;
+    const px = (M[0] * u + M[1] * v + M[2]) / z * fb + b.w / 2, py = (M[3] * u + M[4] * v + M[5]) / z * fb + b.h / 2;
+    if (px < 0 || py < 0 || px >= b.w - 1 || py >= b.h - 1) continue;
+    const i = py | 0, j = px | 0, fx = px - j, fy = py - i, q = i * b.w + j;
+    const p = a.d[y * a.w + x];
+    const o = (b.d[q] * (1 - fx) + b.d[q + 1] * fx) * (1 - fy) + (b.d[q + b.w] * (1 - fx) + b.d[q + b.w + 1] * fx) * fy;
+    n++; sa += p; sb += o; aa += p * p; bb += o * o; ab += p * o;
+  }
+  const total = Math.floor(a.h / step) * a.w * 0.55 / step;
+  if (n < total * 0.08) return -1;
+  const score = (ab - sa * sb / n) / (Math.sqrt((aa - sa * sa / n) * (bb - sb * sb / n)) || 1);
+  return score * Math.min(1, Math.sqrt(n / total / 0.2));       // a small overlap agrees by chance more easily
+}
+
+function alignSides(left, right, la, lb) {
+  let best = [];
+  const a = detail(left, 240), b = detail(right, 240);
+  for (let y = -1.36; y <= -0.88; y += 0.02) for (let x = -0.14; x <= 0.141; x += 0.02) for (let z = -0.34; z <= 0.101; z += 0.02)
+    best.push([agreement(a, b, la, lb, [x, y, z], 4), [x, y, z]]);
+  best.sort((p, q) => q[0] - p[0]);
+  best = best.slice(0, 12);
+  for (const [w, step, sizes] of [[240, 2, [0.01, 0.005]], [480, 3, [0.004, 0.002]], [960, 4, [0.001, 0.0005]]]) {
+    const A = detail(left, w), B = detail(right, w);
+    best = best.map(([, r]) => {
+      let s = agreement(A, B, la, lb, r, step);
+      for (const d of sizes) for (let again = 0, moved = true; moved && again < 12; again++) {
+        moved = false;
+        const c = r;
+        for (let k = 0; k < 27; k++) {
+          const t = [c[0] + (k % 3 - 1) * d, c[1] + ((k / 3 | 0) % 3 - 1) * d, c[2] + ((k / 9 | 0) - 1) * d];
+          const v = agreement(A, B, la, lb, t, step);
+          if (v > s + 1e-6) { s = v; r = t; moved = true; }
+        }
+      }
+      return [s, r];
+    }).sort((p, q) => q[0] - p[0]).slice(0, w === 240 ? 4 : 1);
+  }
+  return { score: best[0][0], turn: best[0][1] };
+}
+
+// both pictures on one cylinder: pixels, size, and the largest rectangle with next to no black
+function stitchSides(left, right, la, lb, turn, width = 1600) {
+  const half = turn.map(v => v / 2), A = [turnMatrix(half.map(v => -v)), turnMatrix(half)];
+  const imgs = [left, right], f = [left.width / la, right.width / lb];
+  // the cylinder stands upright when the pair looks down by TILT
+  const down = [0, Math.cos(TILT), Math.sin(TILT)], fwd = [0, -Math.sin(TILT), Math.cos(TILT)];
+  const at = (i, th, hh) => {
+    const s = Math.sin(th), c = Math.cos(th), d = [s, hh * down[1] + c * fwd[1], hh * down[2] + c * fwd[2]], M = A[i];
+    const z = M[6] * d[0] + M[7] * d[1] + M[8] * d[2];
+    if (z < 0.05) return null;
+    const x = (M[0] * d[0] + M[1] * d[1] + M[2] * d[2]) / z * f[i] + imgs[i].width / 2;
+    const y = (M[3] * d[0] + M[4] * d[1] + M[5] * d[2]) / z * f[i] + imgs[i].height / 2;
+    return x >= 0 && y >= 0 && x < imgs[i].width && y < imgs[i].height ? [x | 0, y | 0] : null;
+  };
+  let t0 = 9, t1 = -9, h0 = 9, h1 = -9;
+  const over = [];            // columns that both cameras see
+  for (let t = -1.6; t <= 1.6; t += 0.01) {
+    let both = 0;
+    for (let h = -1.2; h <= 1.4; h += 0.02) {
+      const l = at(0, t, h), r = at(1, t, h);
+      if (l || r) { t0 = Math.min(t0, t); t1 = Math.max(t1, t); h0 = Math.min(h0, h); h1 = Math.max(h1, h); }
+      if (l && r) both++;
+    }
+    if (both > 10) over.push(t);
+  }
+  const s = width / (t1 - t0), height = Math.round((h1 - h0) * s), seam = over.length ? (over[0] + over[over.length - 1]) / 2 : 0;
+  // even out the brightness and colour where both see the same
+  const sum = [[1, 1, 1], [1, 1, 1]];
+  for (const t of over) for (let h = h0; h < h1; h += 0.02) {
+    const p = [at(0, t, h), at(1, t, h)];
+    if (p[0] && p[1]) for (const i of [0, 1]) for (let k = 0; k < 3; k++) sum[i][k] += imgs[i].data[(p[i][1] * imgs[i].width + p[i][0]) * 4 + k];
+  }
+  const gain = [0, 1, 2].map(k => Math.max(0.4, Math.min(2.5, sum[0][k] / sum[1][k])));
+  const data = new Uint8ClampedArray(width * height * 4), full = new Uint8Array(width * height);
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+    const t = t0 + (x + 0.5) / s, h = h0 + (y + 0.5) / s, first = t < seam ? 0 : 1;
+    let i = first, p = at(i, t, h);
+    if (!p) { i = 1 - first; p = at(i, t, h); }
+    const o = (y * width + x) * 4;
+    data[o + 3] = 255;
+    if (!p) continue;
+    full[y * width + x] = 1;
+    const q = (p[1] * imgs[i].width + p[0]) * 4;
+    for (let k = 0; k < 3; k++) data[o + k] = imgs[i].data[q + k] * (i ? gain[k] : 1);
+  }
+  return { data, width, height, keep: largestFrame(full, width, height) };
+}
+
+// [x, y, width, height] of the largest rectangle with at most 2% black, and that only in the corners:
+// little enough to hide by stretching the picture there
+function largestFrame(full, w, h, step = 8, allow = 0.02) {
+  const W = w / step | 0, H = h / step | 0, sum = new Int32Array((W + 1) * (H + 1));    // black above and left of each point
+  const black = (x, y) => full[(y * step + step / 2) * w + x * step + step / 2] ? 0 : 1;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++)
+    sum[(y + 1) * (W + 1) + x + 1] = sum[y * (W + 1) + x + 1] + sum[(y + 1) * (W + 1) + x] - sum[y * (W + 1) + x] + black(x, y);
+  const count = (x0, y0, x1, y1) => sum[y1 * (W + 1) + x1] - sum[y0 * (W + 1) + x1] - sum[y1 * (W + 1) + x0] + sum[y0 * (W + 1) + x0];
+  const a = W / 3 | 0, b = 2 * W / 3 | 0;
+  let best = [0, 0, 0, 0], area = 0;
+  for (let y0 = 0; y0 < H / 2; y0++) for (let y1 = H; y1 > H / 2; y1--) {
+    if ((y1 - y0) * W <= area) break;
+    if (count(a, y0, b, y1)) continue;
+    for (let x0 = 0; x0 < W / 4; x0++) for (let x1 = W; x1 > 3 * W / 4; x1--) {
+      const size = (x1 - x0) * (y1 - y0);
+      if (size <= area) break;
+      if (count(x0, y0, x1, y1) <= allow * size) { area = size; best = [x0, y0, x1 - x0, y1 - y0].map(v => v * step); break; }
+    }
+  }
+  return best;
 }
 
 const cams = [new Camera("Left", "MAX"), new Camera("Right", "HERO11")];
@@ -255,6 +461,7 @@ function draw() {
   b.classList.toggle("on", on);
   // starting needs both cameras; stopping must work with whichever one answers
   b.disabled = busy || !(on ? cams.some(c => c.connected) : cams.every(c => c.connected));
+  drawSides();
   $("setup").disabled = busy || on || !cams.some(c => c.connected);
 }
 
@@ -283,6 +490,105 @@ $("setup").onclick = () => work("Applying the settings…", async () => {
   $("report").querySelector("textarea").value = cams.map(c => c.report).filter(Boolean).join("\n\n");
   $("report").hidden = false;
   say(cams.some(c => c.problems.length) ? "Some settings are not right yet, see above." : "All settings are applied.");
+});
+
+// ---- Aiming check ----
+const CAMERA = "http://10.5.5.9:8080/videos/DCIM/";      // every GoPro has this address on its own Wi-Fi
+for (const c of cams) {
+  const d = document.createElement("div");
+  d.className = "side";
+  d.innerHTML = `<strong>${c.role}</strong><p class="wifi"></p><button class="load">Load from camera</button>
+    <a target="_blank" rel="noopener">Open the clip</a>
+    <label>or choose a saved clip or a still from it<input type="file" accept="image/*,video/*"></label><p class="got"></p>`;
+  d.querySelector(".load").onclick = async () => {
+    const got = d.querySelector(".got");
+    got.textContent = "Loading…";
+    try {
+      if (!c.clip) throw new Error("no clip name");
+      const small = c.clip.replace(/\/G.(\d+)\.MP4$/i, "/GL$1.LRV");       // the camera's own small copy, if there is one
+      let blob;
+      for (const path of new Set([small, c.clip])) {
+        const answer = await fetch(CAMERA + path, { signal: AbortSignal.timeout(30000) });
+        if (answer.ok) { blob = await answer.blob(); break; }
+      }
+      if (!blob) throw new Error("not on this camera");
+      await take(c, new Blob([blob], { type: "video/mp4" }));
+    } catch {
+      got.textContent = "Couldn't load it here. Check that the phone is on this camera's Wi-Fi. If it is, this browser blocks it, as iPhones do: open the clip, save it, and choose it below.";
+    }
+  };
+  d.querySelector("input").onchange = async e => {
+    const file = e.target.files[0];
+    if (file) await take(c, file).catch(err => { d.querySelector(".got").textContent = `Can't use that: ${err.message}.`; });
+  };
+  $("sides").append(d);
+  c.side = d;
+}
+
+function drawSides() {
+  $("clips").disabled = busy || !cams.some(c => c.connected) || cams.some(c => c.info.encoding);
+  for (const c of cams) {
+    c.side.querySelector(".wifi").textContent = c.wifi ? `Wi-Fi: ${c.wifi.name}, password: ${c.wifi.password}` : "";
+    c.side.querySelector(".load").hidden = !c.clip;
+    const a = c.side.querySelector("a");
+    a.href = CAMERA + (c.clip || "100GOPRO/");
+    a.textContent = c.clip ? "Open the clip" : "Open the camera's files";
+  }
+}
+
+async function pixels(file) {    // a picture, or the frame half a second into a clip, 960 wide
+  const url = URL.createObjectURL(file), video = file.type.startsWith("video/") || /\.(mp4|lrv|mov)$/i.test(file.name || "");
+  try {
+    const el = document.createElement(video ? "video" : "img");
+    await new Promise((done, fail) => {
+      setTimeout(() => fail(new Error("it doesn't open")), 20000);
+      el.onerror = () => fail(new Error("this browser can't open it"));
+      if (video) {
+        el.muted = el.playsInline = true; el.preload = "auto";
+        el.onloadeddata = () => { el.onseeked = done; el.currentTime = Math.min(0.5, el.duration / 2 || 0); };
+      } else el.onload = done;
+      el.src = url;
+      if (video) el.load();
+    });
+    const w = video ? el.videoWidth : el.naturalWidth, h = video ? el.videoHeight : el.naturalHeight;
+    if (Math.abs(w / h - 16 / 9) > 0.03) throw new Error("it isn't 16:9, so it isn't from a clip with the game settings");
+    const c = Object.assign(document.createElement("canvas"), { width: 960, height: 540 }), g = c.getContext("2d");
+    g.drawImage(el, 0, 0, 960, 540);
+    return g.getImageData(0, 0, 960, 540);
+  } finally { URL.revokeObjectURL(url); }
+}
+
+async function take(c, file) {
+  c.still = null;
+  c.still = await pixels(file);
+  c.side.querySelector(".got").textContent = "Got it.";
+  await aim();
+}
+
+async function aim() {
+  const [l, r] = cams;
+  if (!l.still || !r.still) { $("aimmsg").textContent = `Now the ${(l.still ? r : l).role.toLowerCase()} camera.`; return; }
+  $("aimmsg").textContent = "Putting them together, about 10 seconds…";
+  await new Promise(done => setTimeout(done, 50));           // let the line above appear
+  const la = LENS[l.profile], lb = LENS[r.profile], fit = alignSides(l.still, r.still, la, lb), sure = fit.score > 0.35;
+  const p = stitchSides(l.still, r.still, la, lb, sure ? fit.turn : TURN);
+  const canvas = $("pano"), g = canvas.getContext("2d");
+  canvas.width = p.width; canvas.height = p.height;
+  const image = g.createImageData(p.width, p.height);
+  image.data.set(p.data); g.putImageData(image, 0, 0);
+  g.strokeStyle = "#ffd400"; g.lineWidth = 4; g.strokeRect(...p.keep);
+  $("panobox").hidden = $("aimhelp").hidden = false;
+  $("aimmsg").textContent = sure ? "Done. The two sides line up."
+    : "The two sides don't line up, so they are placed as at earlier games. Check that left and right aren't swapped, that the camera models above are right, and that both show the same piece of wall in the middle.";
+}
+$("pano").onclick = () => $("pano").classList.toggle("big");
+
+$("clips").onclick = () => work("Recording 2 seconds on each camera…", async () => {
+  const on = cams.filter(c => c.connected), r = await Promise.allSettled(on.map(c => c.aimClip()));
+  for (const c of on) { c.still = null; c.side.querySelector(".got").textContent = ""; }
+  const wrong = on.filter((c, i) => r[i].status === "rejected");
+  say(wrong.length ? `Check the ${wrong.map(c => c.role.toLowerCase()).join(" and ")} camera: the clip didn't work. Make sure it isn't recording.` : "Clips recorded.");
+  $("aimmsg").textContent = "";
 });
 
 $("copy").onclick = async () => {
